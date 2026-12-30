@@ -1,0 +1,423 @@
+namespace ce_federate
+
+priv fn pk_a() -> str { "1111111111111111111111111111111111111111111111111111111111111111" }
+priv fn pk_b() -> str { "2222222222222222222222222222222222222222222222222222222222222222" }
+priv fn pk_c() -> str { "3333333333333333333333333333333333333333333333333333333333333333" }
+priv fn pk_founder() -> str { "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }
+
+priv fn mk_signed_manifest(slug: str, rev: u64, pub_pk: str, payload: str, origin: str) -> CapabilityManifest {
+    let cid = compute_bundle_cid(payload)
+    let draft = CapabilityManifest {
+        slug: slug.clone(),
+        ce_uri: "ce://$slug",
+        version: "1.0.$rev",
+        revision: rev,
+        publisher_pk: pub_pk.clone(),
+        bundle_cid: cid.clone(),
+        bundle_bytes: payload.len(),
+        license: LICENSE_DUAL,
+        protocol: CONTENT_PROTOCOL,
+        sig_digest: "",
+        mirror_origin: origin.clone(),
+        published_at_s: 1798589299,
+    }
+    let sig = compute_manifest_sig_digest(draft)
+    CapabilityManifest {
+        slug: slug.clone(),
+        ce_uri: draft.ce_uri,
+        version: draft.version,
+        revision: rev,
+        publisher_pk: pub_pk.clone(),
+        bundle_cid: cid,
+        bundle_bytes: payload.len(),
+        license: LICENSE_DUAL,
+        protocol: CONTENT_PROTOCOL,
+        sig_digest: sig,
+        mirror_origin: origin.clone(),
+        published_at_s: 1798589299,
+    }
+}
+
+priv fn mk_signed_revocation(id: str, slug: str, cid: str, issuer: str, reason: str) -> RevocationNotice {
+    let draft = RevocationNotice {
+        revocation_id: id.clone(),
+        target_slug: slug.clone(),
+        target_cid: cid.clone(),
+        issuer_pk: issuer.clone(),
+        reason: reason.clone(),
+        issued_at_s: 1798589400,
+        sig_digest: "",
+    }
+    let sig = compute_revocation_sig_digest(draft)
+    RevocationNotice {
+        revocation_id: id.clone(),
+        target_slug: slug.clone(),
+        target_cid: cid.clone(),
+        issuer_pk: issuer.clone(),
+        reason: reason.clone(),
+        issued_at_s: 1798589400,
+        sig_digest: sig,
+    }
+}
+
+test "official BLAKE3-256 test vector and CID formatting" {
+    assert blake3_hex("hello") == "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+    let cid = compute_bundle_cid("hello")
+    assert cid == "cid:ce-fed-ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+    assert is_valid_cid(cid)
+    assert !is_valid_cid("cid:ce-fed-short")
+    assert !is_valid_cid("sha256:ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f")
+}
+
+test "pure ce:// URI, slug, loopback leak, 10-family secret and 4 passkey lock guards" {
+    assert is_safe_slug("federate")
+    assert is_safe_slug("community-weather-2")
+    assert !is_safe_slug("ab")
+    assert !is_safe_slug("bad--slug")
+    assert !is_safe_slug("trailing-")
+    assert !is_safe_slug("UPPER")
+    assert is_valid_ce_uri("ce://federate")
+    assert is_valid_ce_uri("ce://market/items")
+    assert !is_valid_ce_uri("http://127.0.0.1:7780/ce/federate/")
+    assert !is_valid_ce_uri("ce://127.0.0.1:7780/ce/federate")
+    assert !is_valid_ce_uri("ce://localhost/demo")
+    assert !is_valid_ce_uri("ce://federate/../secret")
+    assert !is_valid_ce_uri("ce://federate/%2e%2e/x")
+    assert is_loopback_leak("http://127.0.0.1:7780/ce/federate/")
+    assert !is_loopback_leak("ce://federate")
+
+    assert contains_secret_family("sk-proj-abc123")
+    assert contains_secret_family("sk-ant-xyz")
+    assert contains_secret_family("ghp_123456")
+    assert contains_secret_family("gho_123456")
+    assert contains_secret_family("AIzaSyFake")
+    assert contains_secret_family("AKIAIOSFODNN7EXAMPLE")
+    assert contains_secret_family("xoxb-123-456")
+    assert contains_secret_family("-----BEGIN PRIVATE KEY-----")
+    assert contains_secret_family("Bearer eyJhbGciOi")
+    assert contains_secret_family("ce_tok_deadbeef")
+    assert !contains_secret_family("MIT OR Apache-2.0 open federated market")
+
+    assert is_passkey_locked_action("Pay")
+    assert is_passkey_locked_action("SignLegal")
+    assert is_passkey_locked_action("PermanentDelete")
+    assert is_passkey_locked_action("ExternalSend")
+    assert !is_passkey_locked_action("Read")
+}
+
+test "multi-seed sovereign admission enforces anti-monopoly org cap and rejects duplicates/leaks" {
+    let seeds: Vec<SeedNode> = []
+    let r1 = admit_seed(mut seeds, SeedNode {
+        seed_id: "seed-nordic-1",
+        operator_org: "org:nordic-coop",
+        pubkey_ed25519_hex: pk_a(),
+        endpoint: "ce://seed-nordic-1",
+        zone: "eu-north",
+        active: true,
+        added_epoch: 1798589000,
+    }, 1)
+    assert r1.ok
+
+    // Same org attempting a 2nd slot when max_per_org == 1 MUST fail closed
+    let r_monopoly = admit_seed(mut seeds, SeedNode {
+        seed_id: "seed-nordic-2",
+        operator_org: "org:nordic-coop",
+        pubkey_ed25519_hex: pk_b(),
+        endpoint: "ce://seed-nordic-2",
+        zone: "eu-north",
+        active: true,
+        added_epoch: 1798589001,
+    }, 1)
+    assert !r_monopoly.ok
+    assert r_monopoly.error_code == "OrgMonopolyRejected"
+
+    // Independent org succeeds
+    let r2 = admit_seed(mut seeds, SeedNode {
+        seed_id: "seed-kenya-1",
+        operator_org: "org:nairobi-mesh",
+        pubkey_ed25519_hex: pk_b(),
+        endpoint: "ce://seed-kenya-1",
+        zone: "af-east",
+        active: true,
+        added_epoch: 1798589002,
+    }, 1)
+    assert r2.ok
+    assert seeds.len() == 2
+
+    // Duplicate key rejected
+    let r_dup = admit_seed(mut seeds, SeedNode {
+        seed_id: "seed-tokyo-1",
+        operator_org: "org:tokyo-lab",
+        pubkey_ed25519_hex: pk_b(),
+        endpoint: "ce://seed-tokyo-1",
+        zone: "ap-east",
+        active: true,
+        added_epoch: 1798589003,
+    }, 1)
+    assert !r_dup.ok
+    assert r_dup.error_code == "DuplicateSeed"
+
+    // Loopback leak rejected
+    let r_leak = admit_seed(mut seeds, SeedNode {
+        seed_id: "seed-bad-1",
+        operator_org: "org:bad",
+        pubkey_ed25519_hex: pk_c(),
+        endpoint: "http://127.0.0.1:7780/ce/seed-bad",
+        zone: "local",
+        active: true,
+        added_epoch: 1798589004,
+    }, 1)
+    assert !r_leak.ok
+    assert r_leak.error_code == "InvalidEndpoint"
+}
+
+test "manifest BLAKE3 CID and publisher forgery detection fail closed" {
+    let payload = "capability-bundle-v1-community-solar"
+    let good = mk_signed_manifest("community-solar", 1, pk_a(), payload, "mirror:nordic")
+    let ok_res = verify_manifest(good, .Some(payload.clone()))
+    assert ok_res.ok
+
+    // Mutated payload (same length, different bytes) -> CidMismatch
+    let tampered_payload = "capability-bundle-v1-community-solaX"
+    let cid_fail = verify_manifest(good, .Some(tampered_payload))
+    assert !cid_fail.ok
+    assert cid_fail.error_code == "CidMismatch"
+
+    // Different byte length -> ByteLengthMismatch
+    let len_fail = verify_manifest(good, .Some("short"))
+    assert !len_fail.ok
+    assert len_fail.error_code == "ByteLengthMismatch"
+
+    // Forged publisher substitution keeping old sig -> SignatureInvalid
+    let forged = CapabilityManifest {
+        slug: good.slug.clone(),
+        ce_uri: good.ce_uri.clone(),
+        version: good.version.clone(),
+        revision: good.revision,
+        publisher_pk: pk_b(),
+        bundle_cid: good.bundle_cid.clone(),
+        bundle_bytes: good.bundle_bytes,
+        license: good.license.clone(),
+        protocol: good.protocol.clone(),
+        sig_digest: good.sig_digest.clone(),
+        mirror_origin: good.mirror_origin.clone(),
+        published_at_s: good.published_at_s,
+    }
+    let forge_fail = verify_manifest(forged, .None)
+    assert !forge_fail.ok
+    assert forge_fail.error_code == "SignatureInvalid"
+}
+
+test "founder-lock prevention: founder key cannot revoke another publisher or enable override" {
+    let payload = "independent-university-physics-lab"
+    let m = mk_signed_manifest("uni-physics-lab", 1, pk_a(), payload, "mirror:uni-uppsala")
+
+    // Founder tries to issue a signed revocation targeting Publisher A's capability -> MUST fail closed
+    let founder_rev = mk_signed_revocation("rev-founder-censor-1", "uni-physics-lab", m.bundle_cid, pk_founder(), "founder attempted global takedown")
+    let rev_chk = verify_revocation_for_manifest(m, founder_rev)
+    assert !rev_chk.ok
+    assert rev_chk.error_code == "UnauthorizedCrossPublisherRevocation"
+
+    // Founder override flag inside TrustPolicy -> MUST fail closed
+    let bad_policy = TrustPolicy {
+        local_owner_pk: pk_b(),
+        trusted_publishers: [],
+        blocked_publishers: [],
+        min_mirror_quorum: 2,
+        require_dual_open_license: true,
+        allow_single_founder_override: true,
+    }
+    let ov_res = reconcile_mirrors([], bad_policy)
+    assert !ov_res.ok
+    assert ov_res.error_code == "FounderOverrideForbidden"
+}
+
+test "multi-mirror quorum censorship resistance and CRDT order independence" {
+    let m_comm = mk_signed_manifest("open-weather", 2, pk_a(), "open-weather-bundle-v2", "mirror:nairobi")
+    let m_comm_old = mk_signed_manifest("open-weather", 1, pk_a(), "open-weather-bundle-v1", "mirror:founder")
+    let m_founder_censor = mk_signed_revocation("rev-censor", "open-weather", m_comm.bundle_cid, pk_founder(), "central censor attempt")
+
+    // Mirror 1 (founder mirror) omits v2 and injects an unauthorized cross-publisher revocation
+    let mir_founder = MirrorSnapshot {
+        mirror_id: "mirror:founder-hq",
+        operator_org: "org:founder-hq",
+        mirror_pk: pk_founder(),
+        entries: [m_comm_old],
+        revocations: [m_founder_censor],
+    }
+    // Mirror 2 & Mirror 3 (independent sovereign community mirrors) serve v2
+    let mir_nordic = MirrorSnapshot {
+        mirror_id: "mirror:nordic-coop",
+        operator_org: "org:nordic-coop",
+        mirror_pk: pk_b(),
+        entries: [mk_signed_manifest("open-weather", 2, pk_a(), "open-weather-bundle-v2", "mirror:nordic")],
+        revocations: [],
+    }
+    let mir_kenya = MirrorSnapshot {
+        mirror_id: "mirror:nairobi-mesh",
+        operator_org: "org:nairobi-mesh",
+        mirror_pk: pk_c(),
+        entries: [mk_signed_manifest("open-weather", 2, pk_a(), "open-weather-bundle-v2", "mirror:nairobi")],
+        revocations: [],
+    }
+
+    let policy = TrustPolicy {
+        local_owner_pk: pk_b(),
+        trusted_publishers: [],
+        blocked_publishers: [],
+        min_mirror_quorum: 2,
+        require_dual_open_license: true,
+        allow_single_founder_override: false,
+    }
+
+    let out1 = reconcile_mirrors([mir_founder, mir_nordic, mir_kenya], policy)
+    assert out1.ok
+    assert out1.admitted.len() == 1
+    assert out1.admitted[0].manifest.revision == 2
+    assert out1.admitted[0].attested_mirrors == 2
+    assert out1.rejected_unauthorized_revocations == 1
+    assert out1.applied_self_revocations == 0
+    assert is_valid_cid(out1.reconciled_catalog_cid)
+
+    // Permuted mirror order produces the exact same deterministic CRDT root CID
+    let mir_f2 = MirrorSnapshot {
+        mirror_id: "mirror:founder-hq",
+        operator_org: "org:founder-hq",
+        mirror_pk: pk_founder(),
+        entries: [mk_signed_manifest("open-weather", 1, pk_a(), "open-weather-bundle-v1", "mirror:founder")],
+        revocations: [mk_signed_revocation("rev-censor", "open-weather", m_comm.bundle_cid, pk_founder(), "central censor attempt")],
+    }
+    let mir_n2 = MirrorSnapshot {
+        mirror_id: "mirror:nordic-coop",
+        operator_org: "org:nordic-coop",
+        mirror_pk: pk_b(),
+        entries: [mk_signed_manifest("open-weather", 2, pk_a(), "open-weather-bundle-v2", "mirror:nordic")],
+        revocations: [],
+    }
+    let mir_k2 = MirrorSnapshot {
+        mirror_id: "mirror:nairobi-mesh",
+        operator_org: "org:nairobi-mesh",
+        mirror_pk: pk_c(),
+        entries: [mk_signed_manifest("open-weather", 2, pk_a(), "open-weather-bundle-v2", "mirror:nairobi")],
+        revocations: [],
+    }
+    let out2 = reconcile_mirrors([mir_k2, mir_f2, mir_n2], TrustPolicy {
+        local_owner_pk: pk_b(),
+        trusted_publishers: [],
+        blocked_publishers: [],
+        min_mirror_quorum: 2,
+        require_dual_open_license: true,
+        allow_single_founder_override: false,
+    })
+    assert out2.ok
+    assert out2.reconciled_catalog_cid == out1.reconciled_catalog_cid
+}
+
+test "valid publisher self-revocation removes target CID while local block only affects local policy" {
+    let m_a = mk_signed_manifest("solar-sim", 1, pk_a(), "solar-sim-v1-bytes", "mirror:nordic")
+    let m_b = mk_signed_manifest("hydro-sim", 1, pk_b(), "hydro-sim-v1-bytes", "mirror:nordic")
+    let self_rev = mk_signed_revocation("rev-self-1", "solar-sim", m_a.bundle_cid, pk_a(), "superseded security fix")
+
+    let mir1 = MirrorSnapshot {
+        mirror_id: "mirror:nordic",
+        operator_org: "org:nordic",
+        mirror_pk: pk_b(),
+        entries: [m_a, m_b],
+        revocations: [self_rev],
+    }
+    let mir2 = MirrorSnapshot {
+        mirror_id: "mirror:tokyo",
+        operator_org: "org:tokyo",
+        mirror_pk: pk_c(),
+        entries: [
+            mk_signed_manifest("solar-sim", 1, pk_a(), "solar-sim-v1-bytes", "mirror:tokyo"),
+            mk_signed_manifest("hydro-sim", 1, pk_b(), "hydro-sim-v1-bytes", "mirror:tokyo"),
+        ],
+        revocations: [],
+    }
+
+    // Local policy blocks pk_b; solar-sim is self-revoked by pk_a -> 0 admitted for this local user
+    let out = reconcile_mirrors([mir1, mir2], TrustPolicy {
+        local_owner_pk: pk_c(),
+        trusted_publishers: [],
+        blocked_publishers: [pk_b()],
+        min_mirror_quorum: 2,
+        require_dual_open_license: true,
+        allow_single_founder_override: false,
+    })
+    assert out.ok
+    assert out.applied_self_revocations == 1
+    assert out.rejected_blocked_local == 1
+    assert out.admitted.is_empty()
+}
+
+test "verifiable governance tally enforces reasons-first, quadratic credits, and no duplicate votes" {
+    let b1 = GovernanceBallot {
+        voter_id: "member:nordic-01",
+        proposal_id: "prop-fed-1.1",
+        approve: true,
+        weight: 3,
+        credit_budget: 9,
+        reason: "Preserves multi-seed diversity and open MIT/Apache-2.0 forkability.",
+    }
+    let b2 = GovernanceBallot {
+        voter_id: "member:nairobi-02",
+        proposal_id: "prop-fed-1.1",
+        approve: true,
+        weight: 2,
+        credit_budget: 9,
+        reason: "Tested clean-HOME community mirror sync across low-bandwidth links.",
+    }
+    let t_ok = verify_governance_tally("prop-fed-1.1", [b1, b2])
+    assert t_ok.ok
+    assert t_ok.yes_weight == 5
+    assert t_ok.no_weight == 0
+    assert t_ok.ballot_count == 2
+    assert is_hex64(t_ok.tally_digest)
+
+    // Short reason fails closed
+    let t_short = verify_governance_tally("prop-fed-1.1", [GovernanceBallot {
+        voter_id: "member:lazy",
+        proposal_id: "prop-fed-1.1",
+        approve: true,
+        weight: 1,
+        credit_budget: 9,
+        reason: "yes",
+    }])
+    assert !t_short.ok
+    assert t_short.error_code == "ReasonTooShort"
+
+    // Exceeding quadratic credit budget (4*4=16 > 9) fails closed
+    let t_cred = verify_governance_tally("prop-fed-1.1", [GovernanceBallot {
+        voter_id: "member:whale",
+        proposal_id: "prop-fed-1.1",
+        approve: true,
+        weight: 4,
+        credit_budget: 9,
+        reason: "Attempting to exceed quadratic credit budget without enough credits.",
+    }])
+    assert !t_cred.ok
+    assert t_cred.error_code == "InsufficientCredits"
+
+    // Duplicate voter fails closed
+    let t_dup = verify_governance_tally("prop-fed-1.1", [
+        GovernanceBallot {
+            voter_id: "member:dup",
+            proposal_id: "prop-fed-1.1",
+            approve: true,
+            weight: 1,
+            credit_budget: 9,
+            reason: "First valid ballot with clear public technical justification.",
+        },
+        GovernanceBallot {
+            voter_id: "member:dup",
+            proposal_id: "prop-fed-1.1",
+            approve: true,
+            weight: 1,
+            credit_budget: 9,
+            reason: "Second duplicate ballot from the same voter must fail closed.",
+        },
+    ])
+    assert !t_dup.ok
+    assert t_dup.error_code == "DuplicateVote"
+}

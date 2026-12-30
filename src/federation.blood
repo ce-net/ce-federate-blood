@@ -1,0 +1,790 @@
+namespace ce_federate
+
+pub const CELL_ID: str = "cell:ce.federate@1.0.0"
+pub const FEDERATION_PROTOCOL: str = "FEDERATION-OPEN-HOSTING-1.0"
+pub const CONTENT_PROTOCOL: str = "TRANA-CAP-CONTENT-1.0"
+pub const LICENSE_DUAL: str = "MIT OR Apache-2.0"
+pub const CID_PREFIX: str = "cid:ce-fed-"
+pub const MANIFEST_SIG_CTX: str = "ce-net.federation.manifest.v1"
+pub const REVOCATION_SIG_CTX: str = "ce-net.federation.revocation.v1"
+pub const CATALOG_ROOT_CTX: str = "ce-net.federation.catalog.v1"
+pub const TALLY_CTX: str = "ce-net.federation.tally.v1"
+pub const MIN_REASON_LEN: u64 = 20
+
+pub struct SeedNode {
+    pub seed_id: str
+    pub operator_org: str
+    pub pubkey_ed25519_hex: str
+    pub endpoint: str
+    pub zone: str
+    pub active: bool
+    pub added_epoch: u64
+}
+
+pub struct CapabilityManifest {
+    pub slug: str
+    pub ce_uri: str
+    pub version: str
+    pub revision: u64
+    pub publisher_pk: str
+    pub bundle_cid: str
+    pub bundle_bytes: u64
+    pub license: str
+    pub protocol: str
+    pub sig_digest: str
+    pub mirror_origin: str
+    pub published_at_s: u64
+}
+
+pub struct RevocationNotice {
+    pub revocation_id: str
+    pub target_slug: str
+    pub target_cid: str
+    pub issuer_pk: str
+    pub reason: str
+    pub issued_at_s: u64
+    pub sig_digest: str
+}
+
+pub struct MirrorSnapshot {
+    pub mirror_id: str
+    pub operator_org: str
+    pub mirror_pk: str
+    pub entries: Vec<CapabilityManifest>
+    pub revocations: Vec<RevocationNotice>
+}
+
+pub struct TrustPolicy {
+    pub local_owner_pk: str
+    pub trusted_publishers: Vec<str>
+    pub blocked_publishers: Vec<str>
+    pub min_mirror_quorum: u64
+    pub require_dual_open_license: bool
+    pub allow_single_founder_override: bool
+}
+
+pub struct AdmittedEntry {
+    pub manifest: CapabilityManifest
+    pub attested_mirrors: u64
+    pub mirror_ids: Vec<str>
+}
+
+pub struct ReconcileOutcome {
+    pub ok: bool
+    pub error_code: str
+    pub admitted: Vec<AdmittedEntry>
+    pub rejected_tampered: u64
+    pub rejected_under_quorum: u64
+    pub rejected_blocked_local: u64
+    pub rejected_unauthorized_revocations: u64
+    pub applied_self_revocations: u64
+    pub reconciled_catalog_cid: str
+}
+
+pub struct CheckOutcome {
+    pub ok: bool
+    pub error_code: str
+    pub detail: str
+}
+
+pub struct GovernanceBallot {
+    pub voter_id: str
+    pub proposal_id: str
+    pub approve: bool
+    pub weight: u64
+    pub credit_budget: u64
+    pub reason: str
+}
+
+pub struct TallyOutcome {
+    pub ok: bool
+    pub error_code: str
+    pub yes_weight: u64
+    pub no_weight: u64
+    pub ballot_count: u64
+    pub tally_digest: str
+}
+
+// -----------------------------------------------------------------------------
+// Encoding, Validation, Secret & Passkey Guards
+// -----------------------------------------------------------------------------
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn bytes32_to_hex(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 15))
+    }
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000" }
+}
+
+pub fn blake3_hex(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.hash.blake3(raw.view_of())
+    bytes32_to_hex(digest)
+}
+
+pub fn blake3_keyed_context_hex(ctx: str, input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.hash.blake3_derive_key(ctx, raw.view_of())
+    bytes32_to_hex(digest)
+}
+
+pub fn compute_bundle_cid(payload: str) -> str {
+    let h = blake3_hex(payload)
+    "$CID_PREFIX$h"
+}
+
+pub fn is_hex64(raw: str) -> bool {
+    if raw.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = raw.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_cid(cid: str) -> bool {
+    if !cid.starts_with(CID_PREFIX) {
+        return false
+    }
+    if cid.len() != CID_PREFIX.len() + 64 {
+        return false
+    }
+    is_hex64(cid[CID_PREFIX.len()..cid.len()].clone())
+}
+
+pub fn is_safe_slug(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() < 3 || s.len() > 40 {
+        return false
+    }
+    let first = s.byte(0)
+    if !(first >= 97 && first <= 122) {
+        return false
+    }
+    if s.contains("--") || s.ends_with("-") || s.contains("..") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_loopback_leak(s: str) -> bool {
+    s.contains("127.0.0.1") || s.contains(":7780") || s.contains("localhost") || s.contains("/ce/")
+}
+
+pub fn is_valid_ce_uri(uri: str) -> bool {
+    if !uri.starts_with("ce://") {
+        return false
+    }
+    if uri.len() < 8 || uri.len() > 128 {
+        return false
+    }
+    if is_loopback_leak(uri) || uri.contains("..") || uri.contains("%2e") || uri.contains("%2E") || uri.contains(" ") {
+        return false
+    }
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b <= 32 || b == 127 {
+            return false
+        }
+    }
+    let rest = uri[5..uri.len()].clone()
+    let parts = rest.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    is_safe_slug(parts[0].clone())
+}
+
+pub fn contains_secret_family(s: str) -> bool {
+    s.contains("sk-proj-")
+        || s.contains("sk-ant-")
+        || s.contains("ghp_")
+        || s.contains("gho_")
+        || s.contains("AIzaSy")
+        || s.contains("AKIA")
+        || s.contains("xoxb-")
+        || s.contains("BEGIN PRIVATE KEY")
+        || s.contains("Bearer eyJ")
+        || s.contains("ce_tok_")
+}
+
+pub fn is_passkey_locked_action(action: str) -> bool {
+    action == "Pay"
+        || action == "SignLegal"
+        || action == "PermanentDelete"
+        || action == "ExternalSend"
+}
+
+// -----------------------------------------------------------------------------
+// Canonical Signing Preimages (Domain-Separated BLAKE3)
+// -----------------------------------------------------------------------------
+
+pub fn compute_manifest_sig_digest(m: CapabilityManifest) -> str {
+    let preimage = "${m.slug}|${m.ce_uri}|${m.version}|${m.revision}|${m.publisher_pk}|${m.bundle_cid}|${m.bundle_bytes}|${m.license}|${m.protocol}|${m.published_at_s}"
+    blake3_keyed_context_hex(MANIFEST_SIG_CTX, preimage)
+}
+
+pub fn compute_revocation_sig_digest(r: RevocationNotice) -> str {
+    let preimage = "${r.revocation_id}|${r.target_slug}|${r.target_cid}|${r.issuer_pk}|${r.reason}|${r.issued_at_s}"
+    blake3_keyed_context_hex(REVOCATION_SIG_CTX, preimage)
+}
+
+// -----------------------------------------------------------------------------
+// 1. Multi-Seed Sovereign Bootstrap Admission (Anti-Monopoly)
+// -----------------------------------------------------------------------------
+
+pub fn admit_seed(mut seeds: Vec<SeedNode>, candidate: SeedNode, max_per_org: u64) -> CheckOutcome {
+    if max_per_org == 0 {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidPolicy",
+            detail: "max_per_org must be >= 1",
+        }
+    }
+    if candidate.seed_id.trim().is_empty() || candidate.operator_org.trim().is_empty() || candidate.zone.trim().is_empty() {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidSeed",
+            detail: "seed_id, operator_org, and zone are required",
+        }
+    }
+    if !is_valid_ce_uri(candidate.endpoint) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidEndpoint",
+            detail: "seed endpoint must be a pure ce:// URI without loopback leaks",
+        }
+    }
+    if !is_hex64(candidate.pubkey_ed25519_hex) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidPubKey",
+            detail: "seed Ed25519 pubkey must be 64 lowercase hex chars",
+        }
+    }
+    if contains_secret_family(candidate.seed_id)
+        || contains_secret_family(candidate.operator_org)
+        || contains_secret_family(candidate.endpoint)
+    {
+        return CheckOutcome {
+            ok: false,
+            error_code: "SecretDetected",
+            detail: "secret pattern rejected fail-closed",
+        }
+    }
+    let org_count: u64 = 0
+    for i in 0..seeds.len() {
+        let existing = seeds[i]
+        if existing.seed_id == candidate.seed_id || existing.pubkey_ed25519_hex == candidate.pubkey_ed25519_hex {
+            return CheckOutcome {
+                ok: false,
+                error_code: "DuplicateSeed",
+                detail: "duplicate seed_id or pubkey rejected",
+            }
+        }
+        if existing.active && existing.operator_org == candidate.operator_org {
+            org_count += 1
+        }
+    }
+    if candidate.active && org_count >= max_per_org {
+        return CheckOutcome {
+            ok: false,
+            error_code: "OrgMonopolyRejected",
+            detail: "single organization cannot exceed max_per_org seed slots",
+        }
+    }
+    seeds.push(SeedNode {
+        seed_id: candidate.seed_id.clone(),
+        operator_org: candidate.operator_org.clone(),
+        pubkey_ed25519_hex: candidate.pubkey_ed25519_hex.clone(),
+        endpoint: candidate.endpoint.clone(),
+        zone: candidate.zone.clone(),
+        active: candidate.active,
+        added_epoch: candidate.added_epoch,
+    })
+    CheckOutcome {
+        ok: true,
+        error_code: "OK",
+        detail: "seed admitted",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Signed Capability Manifest Verification (BLAKE3 CID + Publisher Binding)
+// -----------------------------------------------------------------------------
+
+pub fn verify_manifest(m: CapabilityManifest, expected_payload: Option<str>) -> CheckOutcome {
+    if !is_safe_slug(m.slug) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidSlug",
+            detail: "slug violates safe lowercase kebab-case rules",
+        }
+    }
+    let expected_uri = "ce://${m.slug}"
+    if !is_valid_ce_uri(m.ce_uri) || (m.ce_uri != expected_uri && !m.ce_uri.starts_with("$expected_uri/")) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidUri",
+            detail: "ce_uri must be pure ce://<slug> without loopback leaks",
+        }
+    }
+    if m.protocol != CONTENT_PROTOCOL {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidProtocol",
+            detail: "manifest protocol must match TRANA-CAP-CONTENT-1.0",
+        }
+    }
+    if m.revision == 0 || m.bundle_bytes == 0 || m.version.trim().is_empty() {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidMetadata",
+            detail: "revision, bundle_bytes, and version must be non-empty/non-zero",
+        }
+    }
+    if !is_hex64(m.publisher_pk) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidPublisherKey",
+            detail: "publisher_pk must be 64 lowercase hex chars",
+        }
+    }
+    if !is_valid_cid(m.bundle_cid) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidCid",
+            detail: "bundle_cid must be cid:ce-fed-<64-hex>",
+        }
+    }
+    if contains_secret_family(m.slug)
+        || contains_secret_family(m.ce_uri)
+        || contains_secret_family(m.license)
+        || contains_secret_family(m.mirror_origin)
+    {
+        return CheckOutcome {
+            ok: false,
+            error_code: "SecretDetected",
+            detail: "secret pattern rejected fail-closed",
+        }
+    }
+    if expected_payload is .Some(body) {
+        if body.len() != m.bundle_bytes {
+            return CheckOutcome {
+                ok: false,
+                error_code: "ByteLengthMismatch",
+                detail: "bundle payload byte length does not match manifest",
+            }
+        }
+        let recomputed = compute_bundle_cid(body)
+        if recomputed != m.bundle_cid {
+            return CheckOutcome {
+                ok: false,
+                error_code: "CidMismatch",
+                detail: "recomputed BLAKE3 CID does not match manifest bundle_cid",
+            }
+        }
+    }
+    let expected_sig = compute_manifest_sig_digest(m)
+    if m.sig_digest != expected_sig {
+        return CheckOutcome {
+            ok: false,
+            error_code: "SignatureInvalid",
+            detail: "manifest signature digest verification failed",
+        }
+    }
+    CheckOutcome {
+        ok: true,
+        error_code: "OK",
+        detail: "manifest verified",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Founder-Lock Prevention & Publisher-Only Revocation Verification
+// -----------------------------------------------------------------------------
+
+pub fn verify_revocation_for_manifest(m: CapabilityManifest, rev: RevocationNotice) -> CheckOutcome {
+    if rev.revocation_id.trim().is_empty() || rev.reason.trim().is_empty() {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidRevocation",
+            detail: "revocation_id and reason are required",
+        }
+    }
+    if !is_hex64(rev.issuer_pk) || !is_valid_cid(rev.target_cid) {
+        return CheckOutcome {
+            ok: false,
+            error_code: "InvalidRevocation",
+            detail: "invalid issuer_pk or target_cid",
+        }
+    }
+    if rev.target_slug != m.slug || rev.target_cid != m.bundle_cid {
+        return CheckOutcome {
+            ok: false,
+            error_code: "TargetMismatch",
+            detail: "revocation target does not match manifest",
+        }
+    }
+    if rev.issuer_pk != m.publisher_pk {
+        return CheckOutcome {
+            ok: false,
+            error_code: "UnauthorizedCrossPublisherRevocation",
+            detail: "no founder or third party may revoke another publisher's capability",
+        }
+    }
+    let expected = compute_revocation_sig_digest(rev)
+    if rev.sig_digest != expected {
+        return CheckOutcome {
+            ok: false,
+            error_code: "SignatureInvalid",
+            detail: "revocation signature digest verification failed",
+        }
+    }
+    CheckOutcome {
+        ok: true,
+        error_code: "OK",
+        detail: "publisher self-revocation verified",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Multi-Mirror OR-LWW CRDT Quorum Reconciliation
+// -----------------------------------------------------------------------------
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_str_vec_in_place(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2 {
+        return
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if xs[j] < xs[i] {
+                let tmp = xs[i].clone()
+                let b = xs[j].clone()
+                xs[i] = move b
+                xs[j] = move tmp
+            }
+        }
+    }
+}
+
+pub fn reconcile_mirrors(mirrors: Vec<MirrorSnapshot>, policy: TrustPolicy) -> ReconcileOutcome {
+    if policy.allow_single_founder_override {
+        return ReconcileOutcome {
+            ok: false,
+            error_code: "FounderOverrideForbidden",
+            admitted: [],
+            rejected_tampered: 0,
+            rejected_under_quorum: 0,
+            rejected_blocked_local: 0,
+            rejected_unauthorized_revocations: 0,
+            applied_self_revocations: 0,
+            reconciled_catalog_cid: "",
+        }
+    }
+    let min_q: u64 = if policy.min_mirror_quorum == 0 { 1 } else { policy.min_mirror_quorum }
+
+    // Step A: Collect all valid manifests across independent mirrors, tracking winners per (publisher_pk, slug)
+    let winners_keys: Vec<str> = []
+    let winners_manifests: Vec<CapabilityManifest> = []
+    let rejected_tampered: u64 = 0
+    let all_revocations: Vec<RevocationNotice> = []
+
+    for mi in 0..mirrors.len() {
+        let mir = mirrors[mi]
+        if mir.mirror_id.trim().is_empty() || !is_hex64(mir.mirror_pk) {
+            rejected_tampered += 1
+            continue
+        }
+        for ri in 0..mir.revocations.len() {
+            let rv = mir.revocations[ri]
+            all_revocations.push(RevocationNotice {
+                revocation_id: rv.revocation_id.clone(),
+                target_slug: rv.target_slug.clone(),
+                target_cid: rv.target_cid.clone(),
+                issuer_pk: rv.issuer_pk.clone(),
+                reason: rv.reason.clone(),
+                issued_at_s: rv.issued_at_s,
+                sig_digest: rv.sig_digest.clone(),
+            })
+        }
+        for ei in 0..mir.entries.len() {
+            let m = mir.entries[ei]
+            let chk = verify_manifest(m, .None)
+            if !chk.ok {
+                rejected_tampered += 1
+                continue
+            }
+            if policy.require_dual_open_license && m.license != LICENSE_DUAL {
+                rejected_tampered += 1
+                continue
+            }
+            let key = "${m.publisher_pk}::${m.slug}"
+            let found_idx: i64 = -1
+            for ki in 0..winners_keys.len() {
+                if winners_keys[ki] == key {
+                    found_idx = ki.to_i64()
+                    break
+                }
+            }
+            let copy_m = CapabilityManifest {
+                slug: m.slug.clone(),
+                ce_uri: m.ce_uri.clone(),
+                version: m.version.clone(),
+                revision: m.revision,
+                publisher_pk: m.publisher_pk.clone(),
+                bundle_cid: m.bundle_cid.clone(),
+                bundle_bytes: m.bundle_bytes,
+                license: m.license.clone(),
+                protocol: m.protocol.clone(),
+                sig_digest: m.sig_digest.clone(),
+                mirror_origin: m.mirror_origin.clone(),
+                published_at_s: m.published_at_s,
+            }
+            if found_idx < 0 {
+                winners_keys.push(move key)
+                winners_manifests.push(move copy_m)
+            } else {
+                let idx = found_idx.to_u64()
+                let cur = winners_manifests[idx]
+                let newer = copy_m.revision > cur.revision
+                    || (copy_m.revision == cur.revision && copy_m.bundle_cid > cur.bundle_cid)
+                if newer {
+                    winners_manifests[idx] = move copy_m
+                }
+            }
+        }
+    }
+
+    // Step B: For each winner, verify revocations (rejecting any cross-publisher/founder attempts) & count mirror quorum
+    let admitted: Vec<AdmittedEntry> = []
+    let rejected_under_quorum: u64 = 0
+    let rejected_blocked_local: u64 = 0
+    let rejected_unauthorized_revocations: u64 = 0
+    let applied_self_revocations: u64 = 0
+
+    for wi in 0..winners_manifests.len() {
+        let win = winners_manifests[wi]
+        let is_revoked = false
+        for ri in 0..all_revocations.len() {
+            let rv = all_revocations[ri]
+            if rv.target_slug == win.slug && rv.target_cid == win.bundle_cid {
+                let rchk = verify_revocation_for_manifest(win, rv)
+                if rchk.ok {
+                    is_revoked = true
+                    applied_self_revocations += 1
+                    break
+                } else if rchk.error_code == "UnauthorizedCrossPublisherRevocation" {
+                    rejected_unauthorized_revocations += 1
+                }
+            }
+        }
+        if is_revoked {
+            continue
+        }
+        if vec_contains_str(policy.blocked_publishers, win.publisher_pk) {
+            rejected_blocked_local += 1
+            continue
+        }
+
+        // Count distinct mirrors attesting exact (publisher_pk, slug, bundle_cid)
+        let att_mirrors: Vec<str> = []
+        for mi in 0..mirrors.len() {
+            let mir = mirrors[mi]
+            if mir.mirror_id.trim().is_empty() || !is_hex64(mir.mirror_pk) {
+                continue
+            }
+            if vec_contains_str(att_mirrors, mir.mirror_id) {
+                continue
+            }
+            for ei in 0..mir.entries.len() {
+                let em = mir.entries[ei]
+                if em.publisher_pk == win.publisher_pk
+                    && em.slug == win.slug
+                    && em.bundle_cid == win.bundle_cid
+                    && em.sig_digest == win.sig_digest
+                {
+                    let ech = verify_manifest(em, .None)
+                    if ech.ok {
+                        att_mirrors.push(mir.mirror_id.clone())
+                        break
+                    }
+                }
+            }
+        }
+
+        let pinned = vec_contains_str(policy.trusted_publishers, win.publisher_pk)
+        if att_mirrors.len() < min_q && !pinned {
+            rejected_under_quorum += 1
+            continue
+        }
+
+        sort_str_vec_in_place(mut att_mirrors)
+        let att_count = att_mirrors.len()
+        admitted.push(AdmittedEntry {
+            manifest: CapabilityManifest {
+                slug: win.slug.clone(),
+                ce_uri: win.ce_uri.clone(),
+                version: win.version.clone(),
+                revision: win.revision,
+                publisher_pk: win.publisher_pk.clone(),
+                bundle_cid: win.bundle_cid.clone(),
+                bundle_bytes: win.bundle_bytes,
+                license: win.license.clone(),
+                protocol: win.protocol.clone(),
+                sig_digest: win.sig_digest.clone(),
+                mirror_origin: win.mirror_origin.clone(),
+                published_at_s: win.published_at_s,
+            },
+            attested_mirrors: att_count,
+            mirror_ids: move att_mirrors,
+        })
+    }
+
+    // Step C: Deterministic order-independent catalog root CID (CRDT commutativity proof)
+    let canonical_lines: Vec<str> = []
+    for ai in 0..admitted.len() {
+        let a = admitted[ai]
+        canonical_lines.push("${a.manifest.publisher_pk}|${a.manifest.slug}|${a.manifest.revision}|${a.manifest.bundle_cid}|${a.attested_mirrors}")
+    }
+    sort_str_vec_in_place(mut canonical_lines)
+    let joined = std.text.join(canonical_lines, "\n")
+    let root_hex = blake3_keyed_context_hex(CATALOG_ROOT_CTX, joined)
+    let root_cid = "$CID_PREFIX$root_hex"
+
+    ReconcileOutcome {
+        ok: true,
+        error_code: "OK",
+        admitted: move admitted,
+        rejected_tampered: rejected_tampered,
+        rejected_under_quorum: rejected_under_quorum,
+        rejected_blocked_local: rejected_blocked_local,
+        rejected_unauthorized_revocations: rejected_unauthorized_revocations,
+        applied_self_revocations: applied_self_revocations,
+        reconciled_catalog_cid: move root_cid,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 5. Verifiable Community Governance Tally (Reasons-First + Quadratic Credits)
+// -----------------------------------------------------------------------------
+
+pub fn verify_governance_tally(proposal_id: str, ballots: Vec<GovernanceBallot>) -> TallyOutcome {
+    if proposal_id.trim().is_empty() {
+        return TallyOutcome {
+            ok: false,
+            error_code: "InvalidProposal",
+            yes_weight: 0,
+            no_weight: 0,
+            ballot_count: 0,
+            tally_digest: "",
+        }
+    }
+    let seen_voters: Vec<str> = []
+    let yes_w: u64 = 0
+    let no_w: u64 = 0
+    let digest_lines: Vec<str> = []
+
+    for i in 0..ballots.len() {
+        let b = ballots[i]
+        if b.proposal_id != proposal_id || b.voter_id.trim().is_empty() {
+            return TallyOutcome {
+                ok: false,
+                error_code: "InvalidBallot",
+                yes_weight: 0,
+                no_weight: 0,
+                ballot_count: 0,
+                tally_digest: "",
+            }
+        }
+        if vec_contains_str(seen_voters, b.voter_id) {
+            return TallyOutcome {
+                ok: false,
+                error_code: "DuplicateVote",
+                yes_weight: 0,
+                no_weight: 0,
+                ballot_count: 0,
+                tally_digest: "",
+            }
+        }
+        if b.reason.trim().len() < MIN_REASON_LEN {
+            return TallyOutcome {
+                ok: false,
+                error_code: "ReasonTooShort",
+                yes_weight: 0,
+                no_weight: 0,
+                ballot_count: 0,
+                tally_digest: "",
+            }
+        }
+        if b.weight == 0 || b.weight > 1000000 {
+            return TallyOutcome {
+                ok: false,
+                error_code: "InvalidWeight",
+                yes_weight: 0,
+                no_weight: 0,
+                ballot_count: 0,
+                tally_digest: "",
+            }
+        }
+        if b.weight * b.weight > b.credit_budget {
+            return TallyOutcome {
+                ok: false,
+                error_code: "InsufficientCredits",
+                yes_weight: 0,
+                no_weight: 0,
+                ballot_count: 0,
+                tally_digest: "",
+            }
+        }
+        seen_voters.push(b.voter_id.clone())
+        let side = if b.approve { "YES" } else { "NO" }
+        if b.approve {
+            yes_w += b.weight
+        } else {
+            no_w += b.weight
+        }
+        digest_lines.push("${b.voter_id}|$side|${b.weight}|${b.reason.trim()}")
+    }
+
+    sort_str_vec_in_place(mut digest_lines)
+    let payload = "$proposal_id\n${std.text.join(digest_lines, "\n")}"
+    let digest = blake3_keyed_context_hex(TALLY_CTX, payload)
+    TallyOutcome {
+        ok: true,
+        error_code: "OK",
+        yes_weight: yes_w,
+        no_weight: no_w,
+        ballot_count: ballots.len(),
+        tally_digest: move digest,
+    }
+}

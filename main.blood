@@ -1,0 +1,81 @@
+namespace ce_federate
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let pk1 = "1111111111111111111111111111111111111111111111111111111111111111"
+    let pk2 = "2222222222222222222222222222222222222222222222222222222222222222"
+    let seeds: Vec<SeedNode> = []
+    let seed_chk = admit_seed(mut seeds, SeedNode {
+        seed_id: "seed-open-1",
+        operator_org: "org:community",
+        pubkey_ed25519_hex: pk1.clone(),
+        endpoint: "ce://federate",
+        zone: "global",
+        active: true,
+        added_epoch: 1798589299,
+    }, 2)
+
+    let payload = "ce-federate-genesis"
+    let cid = compute_bundle_cid(payload)
+    let draft = CapabilityManifest {
+        slug: "federate",
+        ce_uri: "ce://federate",
+        version: "1.0.0",
+        revision: 1,
+        publisher_pk: pk1.clone(),
+        bundle_cid: cid.clone(),
+        bundle_bytes: payload.len(),
+        license: LICENSE_DUAL,
+        protocol: CONTENT_PROTOCOL,
+        sig_digest: "",
+        mirror_origin: "mirror:community",
+        published_at_s: 1798589299,
+    }
+    let sig = compute_manifest_sig_digest(draft)
+    let manifest = CapabilityManifest {
+        slug: "federate",
+        ce_uri: "ce://federate",
+        version: "1.0.0",
+        revision: 1,
+        publisher_pk: pk1.clone(),
+        bundle_cid: cid.clone(),
+        bundle_bytes: payload.len(),
+        license: LICENSE_DUAL,
+        protocol: CONTENT_PROTOCOL,
+        sig_digest: sig,
+        mirror_origin: "mirror:community",
+        published_at_s: 1798589299,
+    }
+    let m_chk = verify_manifest(manifest, .Some(payload))
+    let mir = MirrorSnapshot {
+        mirror_id: "mirror:community",
+        operator_org: "org:community",
+        mirror_pk: pk2.clone(),
+        entries: [manifest],
+        revocations: [],
+    }
+    let rec = reconcile_mirrors([mir], TrustPolicy {
+        local_owner_pk: pk2.clone(),
+        trusted_publishers: [pk1.clone()],
+        blocked_publishers: [],
+        min_mirror_quorum: 1,
+        require_dual_open_license: true,
+        allow_single_founder_override: false,
+    })
+    let tally = verify_governance_tally("prop-genesis", [GovernanceBallot {
+        voter_id: "member:genesis",
+        proposal_id: "prop-genesis",
+        approve: true,
+        weight: 1,
+        credit_budget: 1,
+        reason: "Ratify open multi-seed federation with zero founder lock.",
+    }])
+    let locked = is_passkey_locked_action("ExternalSend")
+    let all_ok = seed_chk.ok && m_chk.ok && rec.ok && tally.ok && locked
+    let line = "ce-federate-blood v1.0.0 | ok=$all_ok | protocol=$FEDERATION_PROTOCOL | catalog_cid=${rec.reconciled_catalog_cid} | tally=${tally.tally_digest}\n"
+    let raw = std.bytes.of_str(line)
+    let wrote = try std.sys.Stdio.write_out(raw.view_of())
+    if wrote.is_err() || !all_ok {
+        return 1
+    }
+    0
+}
